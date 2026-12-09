@@ -125,10 +125,11 @@ aidl_interface {
 aidl_interface {
     name: "android.security.postprocessor",
     srcs: ["android/security/postprocessor/*.aidl"],
+    defaults: ["android.hardware.security.keymint-latest-defaults"],
     unstable: true,
     backend: {
         java: {
-            enabled: false,
+            platform_apis: true,
         },
         cpp: {
             enabled: false,

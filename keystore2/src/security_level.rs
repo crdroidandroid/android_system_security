@@ -69,7 +69,7 @@ use android_system_keystore2::aidl::android::system::keystore2::{
 };
 use anyhow::{anyhow, Context, Result};
 use log::error;
-use postprocessor_client::process_certificate_chain;
+use postprocessor_client::{generate_software_attestation, process_certificate_chain};
 use rkpd_client::store_rkpd_attestation_key;
 use rustutils::android::system_properties::read_bool;
 use std::convert::TryInto;
@@ -94,6 +94,56 @@ pub struct KeystoreSecurityLevel {
 
 // Blob of 32 zeroes used as empty masking key.
 static ZERO_BLOB_32: &[u8] = &[0; 32];
+
+/// Attestation-only KeyMint tags that describe the certificate rather than the key
+/// itself; these must be stripped before importing a software-generated key.
+fn is_attestation_tag(tag: Tag) -> bool {
+    tag == Tag::ATTESTATION_CHALLENGE
+        || tag == Tag::ATTESTATION_APPLICATION_ID
+        || tag == Tag::ATTESTATION_ID_BRAND
+        || tag == Tag::ATTESTATION_ID_DEVICE
+        || tag == Tag::ATTESTATION_ID_PRODUCT
+        || tag == Tag::ATTESTATION_ID_SERIAL
+        || tag == Tag::ATTESTATION_ID_IMEI
+        || tag == Tag::ATTESTATION_ID_SECOND_IMEI
+        || tag == Tag::ATTESTATION_ID_MEID
+        || tag == Tag::ATTESTATION_ID_MANUFACTURER
+        || tag == Tag::ATTESTATION_ID_MODEL
+        || tag == Tag::DEVICE_UNIQUE_ATTESTATION
+        || tag == Tag::CERTIFICATE_SERIAL
+        || tag == Tag::CERTIFICATE_SUBJECT
+        || tag == Tag::CERTIFICATE_NOT_BEFORE
+        || tag == Tag::CERTIFICATE_NOT_AFTER
+}
+
+/// True when KeyMint rejected generation because hardware attestation is not
+/// available (-10003, the provisioning errors, or a secure-world comms failure),
+/// so a software fallback is appropriate.
+fn is_attestation_unavailable(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<crate::error::Error>() {
+        Some(crate::error::Error::Km(code)) => {
+            *code == ErrorCode(-10003)
+                || *code == ErrorCode::ATTESTATION_KEYS_NOT_PROVISIONED
+                || *code == ErrorCode::ATTESTATION_IDS_NOT_PROVISIONED
+                || *code == ErrorCode::SECURE_HW_COMMUNICATION_FAILED
+        }
+        _ => false,
+    }
+}
+
+/// Trickystore's TEE-health probes generate keys solely to observe whether the hardware
+/// can attest (and to extract the verified-boot hash from a real attestation). They must
+/// reflect the real hardware state: if the software fallback fires for them, the probe
+/// "probe succeeds" and, worse, the Java certificate generator that the fallback invokes
+/// re-runs the same boot-hash probe, recursing (and deadlocking) across the keystore2 ->
+/// system_server binder boundary during boot. Skip the fallback for these probe aliases.
+fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
+    matches!(
+        alias,
+        Some(a) if a.starts_with("trickystore_attestation_key")
+            || a.starts_with("TrickyStoreTeeCheck")
+    )
+}
 
 impl KeystoreSecurityLevel {
     /// Creates a new security level instance wrapped in a
@@ -681,6 +731,79 @@ impl KeystoreSecurityLevel {
         })
     }
 
+    /// When the cert processor is enabled, route the freshly generated attestation
+    /// certificate chain through the external `rkp_cert_processor.service` so a
+    /// keybox service can replace the leaf and its chain consistently. This makes the
+    /// generateKey reply agree with the stored (getKeyEntry) chain, instead of
+    /// diverging when only the Java layer re-signs the leaf.
+    fn maybe_post_process_attestation_chain(
+        &self,
+        creation_result: KeyCreationResult,
+    ) -> KeyCreationResult {
+        if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
+            let _wp = self.watch_millis(
+                concat!(
+                    "KeystoreSecurityLevel::generate_key: ",
+                    "calling KeystorePostProcessor::process_certificate_chain",
+                ),
+                1000, // Post processing may take a little while due to an external call.
+            );
+            let mut result = creation_result;
+            result.certificateChain =
+                process_certificate_chain(result.certificateChain, Vec::new());
+            result
+        } else {
+            creation_result
+        }
+    }
+
+    /// Generates a software key plus a keybox-signed certificate chain when the hardware
+    /// KeyMint cannot attest (its attestation key is unusable). The Java certificate
+    /// processor produces the PKCS#8 key and the chain; we import the key through the
+    /// KeyMint and attach the returned chain so the generateKey reply still carries a
+    /// certificate.
+    fn generate_software_attested_key(
+        &self,
+        caller_uid: AppUid,
+        params: &[KeyParameter],
+    ) -> Result<KeyCreationResult> {
+        let material = generate_software_attestation(
+            params,
+            self.security_level,
+            caller_uid.0 as u32,
+        )
+        .context(ks_err!("Trying to generate a software attestation."))?;
+
+        // Strip the certificate-only attestation tags before importKey, but keep
+        // NOT_BEFORE/NOT_AFTER: KeyMint importKey rejects the import without them.
+        let import_params: Vec<KeyParameter> = params
+            .iter()
+            .filter(|p| !is_attestation_tag(p.tag)
+                || p.tag == Tag::CERTIFICATE_NOT_BEFORE
+                || p.tag == Tag::CERTIFICATE_NOT_AFTER)
+            .cloned()
+            .collect();
+
+        // Attestation keys are always RSA or EC, so PKCS#8 is the correct import
+        // format for the software-generated private key material.
+        let format = KeyFormat::PKCS8;
+
+        let mut creation_result = map_km_error({
+            let _wp = self.watch(
+                "KeystoreSecurityLevel::generate_key (software): calling importKey.",
+            );
+            self.keymint.importKey(&import_params, format, material.keyData.as_slice(), None)
+        })
+        .context(ks_err!("Trying to import the software attested key."))?;
+
+        creation_result.certificateChain = vec![
+            Certificate { encodedCertificate: material.certificate },
+            Certificate { encodedCertificate: material.certificateChain },
+        ];
+
+        Ok(creation_result)
+    }
+
     fn generate_key(
         &self,
         key: &KeyDescriptor,
@@ -755,7 +878,8 @@ impl KeystoreSecurityLevel {
                       attestation key, params: {:?}.",
                     log_security_safe_params(&params)
                 ))
-                .map(|(result, _)| result),
+                .map(|(result, _)| result)
+                .map(|result| self.maybe_post_process_attestation_chain(result)),
             Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs }) => {
                 self.upgrade_rkpd_keyblob_if_required_with(&attestation_key.keyBlob, &[], |blob| {
                     let dynamic_attest_key = Some(AttestationKey {
@@ -775,7 +899,7 @@ impl KeystoreSecurityLevel {
                     log_security_safe_params(&params)
                 ))
                 .map(|(mut result, _)| {
-                    if read_bool("remote_provisioning.use_cert_processor", false).unwrap_or(false) {
+                    if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
                         let _wp = self.watch_millis(
                             concat!(
                                 "KeystoreSecurityLevel::generate_key (RkpdProvisioned): ",
@@ -802,11 +926,24 @@ impl KeystoreSecurityLevel {
                     result
                 })
             }
-            None => self.generate_key_and_retry_on_att_id_mismatch(&params, None).context(ks_err!(
-                "While generating without a provided \
-                 attestation key and params: {:?}.",
-                log_security_safe_params(&params)
-            )),
+            None => self
+                .generate_key_and_retry_on_att_id_mismatch(&params, None)
+                .context(ks_err!(
+                    "While generating without a provided \
+                     attestation key and params: {:?}.",
+                    log_security_safe_params(&params)
+                ))
+                .map(|result| self.maybe_post_process_attestation_chain(result)),
+        };
+
+        let creation_result = match creation_result {
+            Err(e)
+                if is_attestation_unavailable(&e)
+                    && !is_internal_tee_probe_alias(key.alias.as_deref()) =>
+            {
+                self.generate_software_attested_key(caller_uid, &params)
+            }
+            other => other,
         }
         .context(ks_err!())?;
 
