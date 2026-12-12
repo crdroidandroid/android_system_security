@@ -23,11 +23,13 @@ use android_security_postprocessor::aidl::android::security::postprocessor::{
     KeyMaterial::KeyMaterial,
 };
 use anyhow::{Context, Result};
+use binder::binder_impl::IBinderInternal;
 use binder::{StatusCode, Strong};
 use log::{error, info, warn};
 use message_macro::source_location_msg;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -38,16 +40,16 @@ pub struct Error(pub StatusCode);
 
 static CERT_PROCESSOR_FAILURE: AtomicBool = AtomicBool::new(false);
 
+// Resolving the service through servicemanager on every call adds hundreds of
+// milliseconds to the RKP attestation path; cache the proxy and reuse it.
+static CERT_PROCESSOR: Mutex<Option<Strong<dyn IKeystoreCertificatePostProcessor>>> =
+    Mutex::new(None);
+
 fn send_certificate_chain_to_processor(
     attestation_chain: CertificateChain,
 ) -> Result<CertificateChain> {
-    let cert_processing_server: Strong<dyn IKeystoreCertificatePostProcessor> = wait_for_interface(
-        // Use a dedicated trickystore service name rather than Google's
-        // "rkp_cert_processor.service": the latter is registered by the rkpd daemon
-        // and its sepolicy neverallow forbids system_server from adding it.
-        "trickystore_cert_processor.service".to_string(),
-    )
-    .context(source_location_msg!("While trying to connect to the post processor service."))?;
+    let cert_processing_server = get_cert_processor()
+        .context(source_location_msg!("While trying to connect to the post processor service."))?;
     cert_processing_server
         .processKeystoreCertificates(&attestation_chain)
         .context(source_location_msg!("While trying to post process certificates."))
@@ -122,25 +124,42 @@ pub fn generate_software_attestation(
     security_level: SecurityLevel,
     caller_uid: u32,
 ) -> Result<KeyMaterial> {
-    let cert_processing_server: Strong<dyn IKeystoreCertificatePostProcessor> = wait_for_interface(
-        "trickystore_cert_processor.service".to_string(),
-    )
-    .context(source_location_msg!("While trying to connect to the post processor service."))?;
+    let cert_processing_server = get_cert_processor()
+        .context(source_location_msg!("While trying to connect to the post processor service."))?;
     cert_processing_server
         .generateSoftwareAttestation(params, security_level, caller_uid as i32)
         .context(source_location_msg!("While trying to generate a software attestation."))
 }
 
-fn wait_for_interface(
-    service_name: String,
-) -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
+fn get_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
+    let mut cached = CERT_PROCESSOR.lock().unwrap();
+    if let Some(proxy) = cached.as_ref() {
+        // The processor runs in system_server, which can restart on its own, so
+        // drop a dead proxy and re-resolve instead of failing every later call.
+        if proxy.as_binder().is_binder_alive() {
+            return Ok(proxy.clone());
+        }
+        *cached = None;
+    }
+    let proxy = connect_cert_processor()?;
+    *cached = Some(proxy.clone());
+    Ok(proxy)
+}
+
+fn connect_cert_processor() -> Result<Strong<dyn IKeystoreCertificatePostProcessor>> {
     if CERT_PROCESSOR_FAILURE.load(Ordering::Relaxed) {
         return Err(Error(StatusCode::INVALID_OPERATION).into());
     }
     let (sender, receiver) = mpsc::channel();
     let _t = thread::spawn(move || {
-        if let Err(e) = sender.send(binder::wait_for_interface(&service_name)) {
-            error!("failed to send result of wait_for_interface({service_name}), likely due to timeout: {e:?}");
+        // Use a dedicated trickystore service name rather than Google's
+        // "rkp_cert_processor.service": the latter is registered by the rkpd daemon
+        // and its sepolicy neverallow forbids system_server from adding it.
+        let service = binder::wait_for_interface::<dyn IKeystoreCertificatePostProcessor>(
+            "trickystore_cert_processor.service",
+        );
+        if let Err(e) = sender.send(service) {
+            error!("failed to send result of wait_for_interface, likely due to timeout: {e:?}");
         }
     });
 

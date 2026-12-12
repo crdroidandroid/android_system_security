@@ -99,6 +99,17 @@ impl RemProvState {
     ) -> Result<Option<(AttestationKey, Vec<u8>)>> {
         if !self.is_asymmetric_key(params) || key.domain != Domain::APP {
             Ok(None)
+        } else if !self.is_rkp_only()
+            && rustutils::android::system_properties::read_bool(
+                "remote_provisioning.use_cert_processor",
+                true,
+            )
+            .unwrap_or(true)
+        {
+            // The cert processor re-signs the leaf with the keybox, so a genuine
+            // rkpd-provisioned key is unused; skip the fetch and let the fast
+            // factory-attestation path (which is also post-processed) run instead.
+            Ok(None)
         } else if !self.is_rkp_enabled() {
             if self.is_rkp_only() {
                 error!("RKP not enabled on an RKP-only device.");
