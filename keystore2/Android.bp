@@ -60,6 +60,7 @@ rust_defaults {
         "liblibc",
         "liblog_rust",
         "libmessage_macro",
+        "libopenssl",
         "libpostprocessor_client",
         "librand",
         "librkpd_client",

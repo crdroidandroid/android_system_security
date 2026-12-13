@@ -54,9 +54,10 @@ use crate::{globals::get_keymint_device, id_rotation::IdRotationState};
 use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
     Algorithm::Algorithm, AttestationKey::AttestationKey, Certificate::Certificate,
     HardwareAuthenticatorType::HardwareAuthenticatorType, IKeyMintDevice::IKeyMintDevice,
-    KeyCreationResult::KeyCreationResult, KeyFormat::KeyFormat,
-    KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin, KeyParameter::KeyParameter,
-    KeyParameterValue::KeyParameterValue, SecurityLevel::SecurityLevel, Tag::Tag,
+    KeyCharacteristics::KeyCharacteristics, KeyCreationResult::KeyCreationResult,
+    KeyFormat::KeyFormat, KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin,
+    KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue,
+    SecurityLevel::SecurityLevel, Tag::Tag,
 };
 use android_hardware_security_keymint::binder::{BinderFeatures, Strong, ThreadState};
 use android_security_metrics::aidl::android::security::metrics::OperationType::OperationType;
@@ -395,8 +396,29 @@ impl KeystoreSecurityLevel {
             .unwrap_key_if_required(&blob_metadata, km_blob)
             .context(ks_err!("Failed to handle super encryption."))?;
 
-        let (begin_result, upgraded_blob) = self
-            .upgrade_keyblob_if_required_with(
+        // A software-backed broken-TEE key (see crate::sw_op) carries its private key in the
+        // blob and never touches the hardware KeyMint, so its operations run in software and
+        // the blob is never upgraded.
+        let (begin_result, upgraded_blob) = if crate::sw_op::is_software_key_blob(&km_blob) {
+            let authorizations: Vec<KmKeyParameter> = match &key_properties {
+                Some((_, props)) => {
+                    props.iter().map(|kp| kp.clone().into_key_parameter()).collect()
+                }
+                None => Vec::new(),
+            };
+            (
+                crate::sw_op::begin_software_operation(
+                    purpose,
+                    &km_blob,
+                    operation_parameters,
+                    &authorizations,
+                )
+                .map_err(Error::Km)
+                .context(ks_err!("Failed to begin software operation."))?,
+                None,
+            )
+        } else {
+            self.upgrade_keyblob_if_required_with(
                 key_id_guard,
                 &km_blob,
                 blob_metadata.km_uuid().copied(),
@@ -433,7 +455,8 @@ impl KeystoreSecurityLevel {
                     }
                 },
             )
-            .context(ks_err!("Failed to begin operation."))?;
+            .context(ks_err!("Failed to begin operation."))?
+        };
 
         let operation_challenge =
             auth_info.finalize_create_authorization(Challenge(begin_result.challenge));
@@ -759,9 +782,11 @@ impl KeystoreSecurityLevel {
 
     /// Generates a software key plus a keybox-signed certificate chain when the hardware
     /// KeyMint cannot attest (its attestation key is unusable). The Java certificate
-    /// processor produces the PKCS#8 key and the chain; we import the key through the
-    /// KeyMint and attach the returned chain so the generateKey reply still carries a
-    /// certificate.
+    /// processor produces the PKCS#8 key and the chain. Rather than importing the key into
+    /// the unusable hardware KeyMint, keep it as a software key blob (see [`crate::sw_op`])
+    /// so that its crypto operations run in software. This lets the key honour the KeyMint
+    /// crypto contract its certificate is signed against - notably RSA-OAEP with a
+    /// configurable MGF1 digest - which a legacy Keymaster HAL cannot perform.
     fn generate_software_attested_key(
         &self,
         caller_uid: AppUid,
@@ -774,34 +799,30 @@ impl KeystoreSecurityLevel {
         )
         .context(ks_err!("Trying to generate a software attestation."))?;
 
-        // Strip the certificate-only attestation tags before importKey, but keep
-        // NOT_BEFORE/NOT_AFTER: KeyMint importKey rejects the import without them.
-        let import_params: Vec<KeyParameter> = params
-            .iter()
-            .filter(|p| !is_attestation_tag(p.tag)
-                || p.tag == Tag::CERTIFICATE_NOT_BEFORE
-                || p.tag == Tag::CERTIFICATE_NOT_AFTER)
-            .cloned()
-            .collect();
+        // The characteristics describe the key itself, so drop the certificate-only
+        // attestation tags but keep the requested crypto parameters (algorithm, digests,
+        // paddings, MGF1 digest, ...) and record a GENERATED origin. getKeyCharacteristics
+        // reads these back, and they must agree with the operations served from crate::sw_op.
+        let mut authorizations: Vec<KeyParameter> =
+            params.iter().filter(|p| !is_attestation_tag(p.tag)).cloned().collect();
+        if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
+            authorizations.push(KeyParameter {
+                tag: Tag::ORIGIN,
+                value: KeyParameterValue::Origin(KeyOrigin::GENERATED),
+            });
+        }
 
-        // Attestation keys are always RSA or EC, so PKCS#8 is the correct import
-        // format for the software-generated private key material.
-        let format = KeyFormat::PKCS8;
-
-        let mut creation_result = map_km_error({
-            let _wp = self.watch(
-                "KeystoreSecurityLevel::generate_key (software): calling importKey.",
-            );
-            self.keymint.importKey(&import_params, format, material.keyData.as_slice(), None)
+        Ok(KeyCreationResult {
+            keyBlob: crate::sw_op::encode_software_key_blob(&material.keyData),
+            keyCharacteristics: vec![KeyCharacteristics {
+                securityLevel: self.security_level,
+                authorizations,
+            }],
+            certificateChain: vec![
+                Certificate { encodedCertificate: material.certificate },
+                Certificate { encodedCertificate: material.certificateChain },
+            ],
         })
-        .context(ks_err!("Trying to import the software attested key."))?;
-
-        creation_result.certificateChain = vec![
-            Certificate { encodedCertificate: material.certificate },
-            Certificate { encodedCertificate: material.certificateChain },
-        ];
-
-        Ok(creation_result)
     }
 
     fn generate_key(
@@ -1305,6 +1326,12 @@ impl KeystoreSecurityLevel {
 
         check_key_permission(KeyPerm::Delete, key, &None)
             .context(ks_err!("delete_key: Checking delete permissions"))?;
+
+        // A software-backed key lives only in the database; the hardware KeyMint has no
+        // record of it, so there is nothing to delete there.
+        if crate::sw_op::is_software_key_blob(key_blob) {
+            return Ok(());
+        }
 
         let km_dev = &self.keymint;
         {

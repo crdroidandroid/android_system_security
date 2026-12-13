@@ -179,6 +179,11 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
     Arc::new(Gc::new_init_with(ASYNC_TASK.clone(), || {
         (
             Box::new(|uuid, blob| {
+                // Software-backed broken-TEE keys exist only in the database; the hardware
+                // KeyMint never saw them, so there is nothing to invalidate there.
+                if crate::sw_op::is_software_key_blob(blob) {
+                    return Ok(());
+                }
                 let km_dev = get_keymint_dev_by_uuid(uuid).map(|(dev, _)| dev)?;
                 let _wp = wd::watch("invalidate key closure: calling IKeyMintDevice::deleteKey");
                 map_km_error(km_dev.deleteKey(blob))
