@@ -117,6 +117,21 @@ fn is_attestation_tag(tag: Tag) -> bool {
         || tag == Tag::CERTIFICATE_NOT_AFTER
 }
 
+// Characteristics policed by Keystore, not the secure backend. AOSP KeyMint
+// returns these under SecurityLevel::KEYSTORE; CREATION_DATETIME in particular
+// is fingerprinted when it appears at any other level.
+fn is_keystore_enforced_tag(tag: Tag) -> bool {
+    tag == Tag::ACTIVE_DATETIME
+        || tag == Tag::ORIGINATION_EXPIRE_DATETIME
+        || tag == Tag::USAGE_EXPIRE_DATETIME
+        || tag == Tag::USAGE_COUNT_LIMIT
+        || tag == Tag::USER_ID
+        || tag == Tag::ALLOW_WHILE_ON_BODY
+        || tag == Tag::CREATION_DATETIME
+        || tag == Tag::MAX_BOOT_LEVEL
+        || tag == Tag::UNLOCKED_DEVICE_REQUIRED
+}
+
 /// True when KeyMint rejected generation because hardware attestation is not
 /// available (-10003, the provisioning errors, or a secure-world comms failure),
 /// so a software fallback is appropriate.
@@ -803,8 +818,15 @@ impl KeystoreSecurityLevel {
         // attestation tags but keep the requested crypto parameters (algorithm, digests,
         // paddings, MGF1 digest, ...) and record a GENERATED origin. getKeyCharacteristics
         // reads these back, and they must agree with the operations served from crate::sw_op.
-        let mut authorizations: Vec<KeyParameter> =
-            params.iter().filter(|p| !is_attestation_tag(p.tag)).cloned().collect();
+        let mut authorizations: Vec<KeyParameter> = Vec::new();
+        let mut keystore_authorizations: Vec<KeyParameter> = Vec::new();
+        for p in params.iter().filter(|p| !is_attestation_tag(p.tag)) {
+            if is_keystore_enforced_tag(p.tag) {
+                keystore_authorizations.push(p.clone());
+            } else {
+                authorizations.push(p.clone());
+            }
+        }
         if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
             authorizations.push(KeyParameter {
                 tag: Tag::ORIGIN,
@@ -812,12 +834,20 @@ impl KeystoreSecurityLevel {
             });
         }
 
+        let mut key_characteristics = vec![KeyCharacteristics {
+            securityLevel: self.security_level,
+            authorizations,
+        }];
+        if !keystore_authorizations.is_empty() {
+            key_characteristics.push(KeyCharacteristics {
+                securityLevel: SecurityLevel::KEYSTORE,
+                authorizations: keystore_authorizations,
+            });
+        }
+
         Ok(KeyCreationResult {
             keyBlob: crate::sw_op::encode_software_key_blob(&material.keyData),
-            keyCharacteristics: vec![KeyCharacteristics {
-                securityLevel: self.security_level,
-                authorizations,
-            }],
+            keyCharacteristics: key_characteristics,
             certificateChain: vec![
                 Certificate { encodedCertificate: material.certificate },
                 Certificate { encodedCertificate: material.certificateChain },
