@@ -40,6 +40,7 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::rsa::Padding;
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
+use rand::random;
 
 /// Marker prefix identifying a software-backed key blob. Distinct enough that it
 /// cannot collide with a hardware/wrapped KeyMint blob.
@@ -486,5 +487,6 @@ pub fn begin_software_operation(
         }),
     };
     let binder = BnKeyMintOperation::new_binder(op, BinderFeatures::default());
-    Ok(BeginResult { challenge: 0, params: Vec::new(), operation: Some(binder) })
+    // Per-operation auth tokens are matched by challenge, so it must be unpredictable.
+    Ok(BeginResult { challenge: random(), params: Vec::new(), operation: Some(binder) })
 }

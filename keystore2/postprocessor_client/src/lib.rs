@@ -47,11 +47,12 @@ static CERT_PROCESSOR: Mutex<Option<Strong<dyn IKeystoreCertificatePostProcessor
 
 fn send_certificate_chain_to_processor(
     attestation_chain: CertificateChain,
+    caller_uid: u32,
 ) -> Result<CertificateChain> {
     let cert_processing_server = get_cert_processor()
         .context(source_location_msg!("While trying to connect to the post processor service."))?;
     cert_processing_server
-        .processKeystoreCertificates(&attestation_chain)
+        .processKeystoreCertificates(&attestation_chain, caller_uid as i32)
         .context(source_location_msg!("While trying to post process certificates."))
 }
 
@@ -60,6 +61,7 @@ fn send_certificate_chain_to_processor(
 pub fn process_certificate_chain(
     certificates: Vec<Certificate>,
     attestation_certs: Vec<u8>,
+    caller_uid: u32,
 ) -> Vec<Certificate> {
     // If no certificates are provided from keymint, return the original chain.
     if certificates.is_empty() {
@@ -92,7 +94,7 @@ pub fn process_certificate_chain(
         leafCertificate: leaf.clone(),
         remainingChain: remaining_chain,
     };
-    let result = send_certificate_chain_to_processor(attestation_chain);
+    let result = send_certificate_chain_to_processor(attestation_chain, caller_uid);
     match result {
         Ok(certificate_chain) => {
             info!("Post processing successful. Replacing certificates.");

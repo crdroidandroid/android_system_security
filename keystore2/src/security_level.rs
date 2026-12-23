@@ -38,7 +38,7 @@ use crate::utils::{
     app_info_for_uid, check_device_attestation_permissions, check_key_permission,
     check_unique_id_attestation_permissions, count_key_entries, is_device_id_attestation_tag,
     key_characteristics_to_internal, log_security_safe_params, watchdog as wd, AndroidUserId,
-    AppUid, Challenge, UNDEFINED_NOT_AFTER,
+    AppUid, Challenge, AID_SYSTEM, UNDEFINED_NOT_AFTER,
 };
 use crate::{
     database::{
@@ -69,7 +69,7 @@ use android_system_keystore2::aidl::android::system::keystore2::{
     KeyMetadata::KeyMetadata, KeyParameters::KeyParameters, ResponseCode::ResponseCode,
 };
 use anyhow::{anyhow, Context, Result};
-use log::error;
+use log::{error, warn};
 use postprocessor_client::{generate_software_attestation, process_certificate_chain};
 use rkpd_client::store_rkpd_attestation_key;
 use rustutils::android::system_properties::read_bool;
@@ -769,6 +769,13 @@ impl KeystoreSecurityLevel {
         })
     }
 
+    /// system_server's own probes must bypass the processor: it runs in system_server and
+    /// can need a lock the probing thread holds while waiting for this call.
+    fn use_cert_processor(caller_uid: AppUid, alias: Option<&str>) -> bool {
+        !(caller_uid == AID_SYSTEM && is_internal_tee_probe_alias(alias))
+            && read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true)
+    }
+
     /// When the cert processor is enabled, route the freshly generated attestation
     /// certificate chain through the external `rkp_cert_processor.service` so a
     /// keybox service can replace the leaf and its chain consistently. This makes the
@@ -777,8 +784,10 @@ impl KeystoreSecurityLevel {
     fn maybe_post_process_attestation_chain(
         &self,
         creation_result: KeyCreationResult,
+        caller_uid: AppUid,
+        alias: Option<&str>,
     ) -> KeyCreationResult {
-        if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
+        if Self::use_cert_processor(caller_uid, alias) {
             let _wp = self.watch_millis(
                 concat!(
                     "KeystoreSecurityLevel::generate_key: ",
@@ -787,8 +796,11 @@ impl KeystoreSecurityLevel {
                 1000, // Post processing may take a little while due to an external call.
             );
             let mut result = creation_result;
-            result.certificateChain =
-                process_certificate_chain(result.certificateChain, Vec::new());
+            result.certificateChain = process_certificate_chain(
+                result.certificateChain,
+                Vec::new(),
+                caller_uid.0 as u32,
+            );
             result
         } else {
             creation_result
@@ -929,8 +941,14 @@ impl KeystoreSecurityLevel {
                       attestation key, params: {:?}.",
                     log_security_safe_params(&params)
                 ))
-                .map(|(result, _)| result)
-                .map(|result| self.maybe_post_process_attestation_chain(result)),
+                // Keep the root of trust consistent with the other attestation paths.
+                .map(|(result, _)| {
+                    self.maybe_post_process_attestation_chain(
+                        result,
+                        caller_uid,
+                        key.alias.as_deref(),
+                    )
+                }),
             Some(AttestationKeyInfo::RkpdProvisioned { attestation_key, attestation_certs }) => {
                 self.upgrade_rkpd_keyblob_if_required_with(&attestation_key.keyBlob, &[], |blob| {
                     let dynamic_attest_key = Some(AttestationKey {
@@ -950,7 +968,7 @@ impl KeystoreSecurityLevel {
                     log_security_safe_params(&params)
                 ))
                 .map(|(mut result, _)| {
-                    if read_bool("remote_provisioning.use_cert_processor", true).unwrap_or(true) {
+                    if Self::use_cert_processor(caller_uid, key.alias.as_deref()) {
                         let _wp = self.watch_millis(
                             concat!(
                                 "KeystoreSecurityLevel::generate_key (RkpdProvisioned): ",
@@ -962,8 +980,11 @@ impl KeystoreSecurityLevel {
                         // post-processing is successful or it would fallback to the original chain
                         // on failure. In either case, we should get back the certificate chain
                         // that is fit for storing with the newly generated key.
-                        result.certificateChain =
-                            process_certificate_chain(result.certificateChain, attestation_certs);
+                        result.certificateChain = process_certificate_chain(
+                            result.certificateChain,
+                            attestation_certs,
+                            caller_uid.0 as u32,
+                        );
                     } else {
                         // The `certificateChain` in a `KeyCreationResult` should normally have one
                         // `Certificate` for each certificate in the chain. To avoid having to
@@ -984,7 +1005,13 @@ impl KeystoreSecurityLevel {
                      attestation key and params: {:?}.",
                     log_security_safe_params(&params)
                 ))
-                .map(|result| self.maybe_post_process_attestation_chain(result)),
+                .map(|result| {
+                    self.maybe_post_process_attestation_chain(
+                        result,
+                        caller_uid,
+                        key.alias.as_deref(),
+                    )
+                }),
         };
 
         let creation_result = match creation_result {
@@ -992,7 +1019,11 @@ impl KeystoreSecurityLevel {
                 if is_attestation_unavailable(&e)
                     && !is_internal_tee_probe_alias(key.alias.as_deref()) =>
             {
-                self.generate_software_attested_key(caller_uid, &params)
+                // Report the hardware error if the fallback declines, e.g. for non-targets.
+                self.generate_software_attested_key(caller_uid, &params).map_err(|fallback_err| {
+                    warn!("Software attestation fallback unavailable: {fallback_err:?}");
+                    e
+                })
             }
             other => other,
         }

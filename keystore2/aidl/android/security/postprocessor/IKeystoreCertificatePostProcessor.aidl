@@ -41,9 +41,13 @@ interface IKeystoreCertificatePostProcessor {
      * certificate chain. In case of any failures/exceptions, keystore would fallback to the
      * original certificate chain.
      *
+     * callerUid is the UID that requested the key. The chain is returned unchanged unless
+     * one of its packages is a configured target.
+     *
      * @hide
      */
-    CertificateChain processKeystoreCertificates(in CertificateChain certificateChain);
+    CertificateChain processKeystoreCertificates(
+            in CertificateChain certificateChain, in int callerUid);
 
     /**
      * Generates a software key and a certificate chain signed by the active keybox for
